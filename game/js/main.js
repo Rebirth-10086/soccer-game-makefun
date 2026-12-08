@@ -7,9 +7,18 @@ import { createAudio } from './audio.js';
 import { ballIsTrappable, updateBall } from './ball.js';
 import { updateCrowd } from './crowd.js';
 import { attackGoalX } from './formations.js';
-import { drawControlsHint, drawFulltime, drawGoalBanner, drawHalftime, drawMeters, drawScoreboard, drawTitle } from './hud.js';
+import { drawControlsHint, drawFulltime, drawGoalBanner, drawHalftime, drawMeters, drawScoreboard, drawSetPiecePrompt, drawTitle } from './hud.js';
 import { createInput } from './input.js';
-import { createMatch, isFullTime, registerGoal, startMatch, updateMatchClock } from './match.js';
+import {
+  classifySetPiece,
+  createMatch,
+  isFullTime,
+  registerGoal,
+  setupSetPiece,
+  startMatch,
+  takeSetPiece,
+  updateMatchClock,
+} from './match.js';
 import { playPass, playPointedPass, playThroughBall } from './passing.js';
 import { chargeLevel, shoot } from './shooting.js';
 import { createAiBrain, closestToBall, updateTeamAi } from './ai.js';
@@ -25,7 +34,19 @@ import {
   updateStamina,
 } from './players.js';
 import { render } from './render.js';
-import { BALL_RADIUS, CANVAS_H, CANVAS_W, FIRST_TOUCH_GRACE_SECONDS, PITCH, PLAYER_RADIUS, TACKLE_RANGE } from './constants.js';
+import {
+  BALL_RADIUS,
+  CANVAS_H,
+  CANVAS_W,
+  CELEBRATION_ARRIVE_SECONDS,
+  FIRST_TOUCH_GRACE_SECONDS,
+  GOAL_CELEBRATION_SECONDS,
+  PITCH,
+  PLAYER_RADIUS,
+  SLOWMO_SCALE,
+  SLOWMO_SECONDS,
+  TACKLE_RANGE,
+} from './constants.js';
 
 const STEP = 1 / 60;
 
@@ -39,13 +60,16 @@ const ctx = canvas.getContext('2d');
 const input = createInput(canvas);
 const audio = createAudio();
 const match = createMatch(seed);
+if (params.get('mode') === '2p') match.mode = '2p';
 const brains = [createAiBrain(), createAiBrain()];
 
 let autopilot = autopilotParam;
 let controlled = null; // the human-controlled home player, or null in autopilot
-let chargeTime = 0; // how long the shoot button has been held
-let shootWasHeld = false;
-let passBuffer = 0; // a pass pressed just before trapping still fires
+let controlled2 = null; // the human-controlled away player in 2P mode
+// Per-human shot state: how long the shoot button has been held, and whether
+// a pass was pressed just before trapping the ball.
+const hs1 = { chargeTime: 0, shootWasHeld: false, passBuffer: 0 };
+const hs2 = { chargeTime: 0, shootWasHeld: false, passBuffer: 0 };
 let time = 0;
 let lastEvents = []; // recent events, for the screenshot script and sounds
 
@@ -85,140 +109,189 @@ window.__game = {
   get controlledName() {
     return controlled ? controlled.name : null;
   },
+  get controlled2Name() {
+    return controlled2 ? controlled2.name : null;
+  },
+  get mode() {
+    return match.mode;
+  },
+  get setPiece() {
+    return match.setPiece
+      ? { type: match.setPiece.type, team: match.setPiece.team, taker: match.setPiece.taker.name }
+      : null;
+  },
 };
 
 if (autostart) startMatch(match);
 
-/** Pick who the human controls: the carrier when we have it, else nearest. */
-function pickControlled() {
-  const home = match.teams[0];
-  if (match.carrier && match.carrier.team === 'home') return match.carrier;
-  return closestToBall(home.players, match.ball);
+// Test hook for the screenshot and input scripts: ?demo=setpiece starts the
+// match and immediately sets up a home corner, so the set-piece flow can be
+// exercised without waiting for a ball to go out of play.
+if (params.get('demo') === 'setpiece') {
+  if (match.phase === 'title') startMatch(match, match.mode);
+  const sp = setupSetPiece(match, 'corner', 'home', 'right');
+  sp.autoTake = false;
+}
+if (params.get('demo') === 'setpiece-goalkick') {
+  if (match.phase === 'title') startMatch(match, match.mode);
+  const sp = setupSetPiece(match, 'goalkick', 'away', 'left');
+  sp.autoTake = true; // the away taker is AI-driven in 1P mode
 }
 
-/** Cycle control to the next-nearest home player when defending. */
-function switchControlled() {
-  const home = match.teams[0];
-  const sorted = [...home.players]
+/** Pick who a human controls on a team: the carrier when they have it, else nearest. */
+function pickControlled(team) {
+  if (match.carrier && match.carrier.team === team.id) return match.carrier;
+  return closestToBall(team.players, match.ball);
+}
+
+/** Cycle control to the next-nearest outfielder on a team when defending. */
+function switchControlled(team, current) {
+  const sorted = [...team.players]
     .filter((p) => p.role !== 'GK')
     .sort((a, b) => distanceTo(a, match.ball) - distanceTo(b, match.ball));
-  if (sorted.length === 0) return;
-  const idx = sorted.indexOf(controlled);
-  controlled = sorted[(idx + 1) % sorted.length];
+  if (sorted.length === 0) return current;
+  const idx = sorted.indexOf(current);
+  return sorted[(idx + 1) % sorted.length];
 }
 
-/** Steer the human-controlled player from the keyboard and mouse. */
-function steerHuman(dt) {
-  if (!controlled || match.phase !== 'play') return;
-  const move = input.moveVector();
-  const sprinting = input.sprintHeld() && (move.x !== 0 || move.y !== 0);
-  controlled.sprinting = sprinting;
-  controlled.pressing = false;
-  const top = controlled.hasBall
-    ? dribbleTopSpeed(controlled)
-    : currentTopSpeed(controlled, sprinting);
+// One driver per human seat: the input accessors and the team they play for.
+// Player 1 uses WASD + J/T/K; player 2 uses the arrows + comma/slash/period.
+const DRIVERS = [
+  {
+    teamIndex: 0,
+    move: () => (match.mode === '2p' ? input.moveVectorP1() : input.moveVector()),
+    sprint: () => input.sprintHeld(),
+    pass: () => input.passPressed(),
+    through: () => input.throughPressed(),
+    shoot: () => input.shootHeld(),
+    useMouse: true,
+  },
+  {
+    teamIndex: 1,
+    move: () => input.moveVectorP2(),
+    sprint: () => input.sprintHeldP2(),
+    pass: () => input.passPressedP2(),
+    through: () => input.throughPressedP2(),
+    shoot: () => input.shootHeldP2(),
+    useMouse: false,
+  },
+];
+
+/**
+ * Steer one human-controlled player from the keyboard and mouse. `player`
+ * is the controlled player, `state` is that seat's shot state, `driver` is
+ * the seat's input accessors. The AI in ai.js owns everyone else.
+ */
+function steerHumanPlayer(dt, player, state, driver) {
+  if (!player || match.phase !== 'play') return;
+  const team = match.teams[driver.teamIndex];
+  const opponents = match.teams[1 - driver.teamIndex];
+  const move = driver.move();
+  const sprinting = driver.sprint() && (move.x !== 0 || move.y !== 0);
+  player.sprinting = sprinting;
+  player.pressing = false;
+  const top = player.hasBall
+    ? dribbleTopSpeed(player)
+    : currentTopSpeed(player, sprinting);
   if (move.x !== 0 || move.y !== 0) {
-    controlled.targetX = controlled.x + move.x * 80;
-    controlled.targetY = controlled.y + move.y * 80;
-    controlled.targetSpeed = top;
-    controlled.facing = Math.atan2(move.y, move.x);
-  } else if (!controlled.hasBall && match.ball.speed() < 340) {
+    player.targetX = player.x + move.x * 80;
+    player.targetY = player.y + move.y * 80;
+    player.targetSpeed = top;
+    player.facing = Math.atan2(move.y, move.x);
+  } else if (!player.hasBall && match.ball.speed() < 340) {
     // Idle and a loose ball is nearby: drift onto it so a pass to the
     // controlled player can be trapped without pixel-perfect steering.
-    const dBall = distanceTo(controlled, match.ball);
+    const dBall = distanceTo(player, match.ball);
     if (dBall < 170) {
-      controlled.targetX = match.ball.x;
-      controlled.targetY = match.ball.y;
-      controlled.targetSpeed = top;
+      player.targetX = match.ball.x;
+      player.targetY = match.ball.y;
+      player.targetSpeed = top;
     } else {
-      controlled.targetX = controlled.x;
-      controlled.targetY = controlled.y;
-      controlled.targetSpeed = 0;
+      player.targetX = player.x;
+      player.targetY = player.y;
+      player.targetSpeed = 0;
     }
   } else {
-    controlled.targetX = controlled.x;
-    controlled.targetY = controlled.y;
-    controlled.targetSpeed = 0;
+    player.targetX = player.x;
+    player.targetY = player.y;
+    player.targetSpeed = 0;
   }
 
-  // Pass: J or a mouse click. A click passes toward the pointer; J passes to
-  // the best-placed teammate. A press made a heartbeat before the ball is
-  // trapped is buffered, so it still fires on the first touch.
-  if (input.passPressed()) {
-    if (controlled.hasBall) {
+  // Pass. A press made a heartbeat before the ball is trapped is buffered,
+  // so it still fires on the first touch. Without the ball, the pass key
+  // switches control to the next-nearest outfielder.
+  if (driver.pass()) {
+    if (player.hasBall) {
       fireHumanPass();
-    } else if (!match.carrier && distanceTo(controlled, match.ball) < 46) {
-      passBuffer = 0.12;
+    } else if (!match.carrier && distanceTo(player, match.ball) < 46) {
+      state.passBuffer = 0.12;
     } else {
-      switchControlled();
+      if (driver.teamIndex === 0) controlled = switchControlled(team, controlled);
+      else controlled2 = switchControlled(team, controlled2);
     }
   }
-  if (passBuffer > 0) {
-    passBuffer -= dt;
-    if (controlled.hasBall) {
+  if (state.passBuffer > 0) {
+    state.passBuffer -= dt;
+    if (player.hasBall) {
       fireHumanPass();
-      passBuffer = 0;
+      state.passBuffer = 0;
     }
   }
 
   function fireHumanPass() {
-    const away = match.teams[1];
-    const home = match.teams[0];
-    const attackDir = match.attackingRight('home') ? 1 : -1;
+    const attackDir = match.attackingRight(team.id) ? 1 : -1;
     let result;
-    if (input.mouse.clicked) {
-      result = playPointedPass(match.ball, controlled, home.players, input.mouse);
+    if (driver.useMouse && input.mouse.clicked) {
+      result = playPointedPass(match.ball, player, team.players, input.mouse);
     } else {
-      result = playPass(match.ball, controlled, home.players, away.players, attackDir);
+      result = playPass(match.ball, player, team.players, opponents.players, attackDir);
     }
     if (result) {
-      match.stats[0].passes += 1;
+      match.stats[driver.teamIndex].passes += 1;
       match.carrier = null;
-      lastEvents.push({ type: 'pass', team: 'home', at: time });
+      lastEvents.push({ type: 'pass', team: team.id, at: time });
       audio.pass();
     }
   }
 
-  // Through ball: T, only with the ball.
-  if (input.throughPressed() && controlled.hasBall) {
-    const away = match.teams[1];
-    const home = match.teams[0];
-    const attackDir = match.attackingRight('home') ? 1 : -1;
-    const result = playThroughBall(match.ball, controlled, home.players, away.players, attackDir);
+  // Through ball, only with the ball.
+  if (driver.through() && player.hasBall) {
+    const attackDir = match.attackingRight(team.id) ? 1 : -1;
+    const result = playThroughBall(match.ball, player, team.players, opponents.players, attackDir);
     if (result) {
-      match.stats[0].passes += 1;
+      match.stats[driver.teamIndex].passes += 1;
       match.carrier = null;
-      lastEvents.push({ type: 'through', team: 'home', at: time });
+      lastEvents.push({ type: 'through', team: team.id, at: time });
       audio.pass();
     }
   }
 
-  // Shoot: hold K/Space to charge, release to fire toward the pointer or facing.
-  const shootHeld = input.shootHeld();
-  if (shootHeld && controlled.hasBall) {
-    chargeTime += dt;
-  } else if (shootWasHeld && controlled.hasBall) {
-    const goalX = attackGoalX(match.attackingRight('home'));
+  // Shoot: hold to charge, release to fire toward the pointer or facing.
+  const shootHeld = driver.shoot();
+  if (shootHeld && player.hasBall) {
+    state.chargeTime += dt;
+  } else if (state.shootWasHeld && player.hasBall) {
+    const goalX = attackGoalX(match.attackingRight(team.id));
     // Aim with the mouse once it has moved; otherwise shoot where facing.
-    const aim = input.mouse.movedAt > 0
-      ? Math.atan2(input.mouse.y - controlled.y, input.mouse.x - controlled.x)
-      : controlled.facing;
-    const result = shoot(match.ball, controlled, goalX, aim, chargeLevel(chargeTime));
-    match.stats[0].shots += 1;
-    match.stats[0].onTarget += 1;
+    const aim = driver.useMouse && input.mouse.movedAt > 0
+      ? Math.atan2(input.mouse.y - player.y, input.mouse.x - player.x)
+      : player.facing;
+    const result = shoot(match.ball, player, goalX, aim, chargeLevel(state.chargeTime));
+    match.stats[driver.teamIndex].shots += 1;
+    match.stats[driver.teamIndex].onTarget += 1;
     match.carrier = null;
-    if (chargeLevel(chargeTime) > 0.6) match.hitStop = 0.05; // hard shot, brief freeze
-    lastEvents.push({ type: 'shoot', team: 'home', charge: chargeLevel(chargeTime), at: time });
-    audio.kick(chargeLevel(chargeTime));
-    chargeTime = 0;
-  } else if (!controlled.hasBall && shootHeld && !shootWasHeld) {
-    // No ball: K/Space is a tackle lunge at the carrier.
-    if (startTackle(controlled)) {
-      lastEvents.push({ type: 'tackle', team: 'home', at: time });
+    if (chargeLevel(state.chargeTime) > 0.6) match.hitStop = 0.05; // hard shot, brief freeze
+    lastEvents.push({ type: 'shoot', team: team.id, charge: chargeLevel(state.chargeTime), at: time });
+    audio.kick(chargeLevel(state.chargeTime));
+    state.chargeTime = 0;
+  } else if (!player.hasBall && shootHeld && !state.shootWasHeld) {
+    // No ball: the shoot key is a tackle lunge at the carrier.
+    if (startTackle(player)) {
+      lastEvents.push({ type: 'tackle', team: team.id, at: time });
     }
   }
-  if (!shootHeld) chargeTime = 0;
-  shootWasHeld = shootHeld;
+  if (!shootHeld) state.chargeTime = 0;
+  state.shootWasHeld = shootHeld;
 }
 
 /** Resolve possession: glue the ball to the carrier, or let someone trap it. */
@@ -339,25 +412,66 @@ function playStep(dt) {
     return;
   }
   time += dt;
+  // Goal highlight: the first second after a goal plays in slow motion, so
+  // the celebration reads before the match resumes. The slow-motion window
+  // is measured in real seconds: the phase timer itself runs slow while the
+  // beat lasts, so it cannot be used to time the beat.
+  if (match.phase === 'goal') match.goalRealAge += dt;
+  const slowmo = match.phase === 'goal' && match.goalRealAge < SLOWMO_SECONDS;
+  const sdt = slowmo ? dt * SLOWMO_SCALE : dt;
+  const goalAge = GOAL_CELEBRATION_SECONDS - match.phaseTimer;
   const events = [];
-  const clockEvent = updateMatchClock(match, dt, audio);
+  const clockEvent = updateMatchClock(match, sdt, audio);
   if (clockEvent === 'halftime') lastEvents.push({ type: 'halftime', at: time });
   if (clockEvent === 'fulltime') lastEvents.push({ type: 'fulltime', at: time });
 
-  updateCrowd(match.crowd, dt);
+  updateCrowd(match.crowd, sdt);
+
+  // Set piece: the ball is dead on the spot until the taker kicks it. An
+  // AI taker kicks on a short timer; a human taker kicks on the pass key.
+  if (match.phase === 'setpiece' && match.setPiece) {
+    const sp = match.setPiece;
+    sp.timer -= sdt;
+    let takeIt = false;
+    if (sp.autoTake) {
+      takeIt = sp.timer <= 0;
+    } else if (sp.team === 'home') {
+      takeIt = input.passPressed();
+    } else {
+      takeIt = input.passPressedP2();
+    }
+    if (takeIt) {
+      const result = takeSetPiece(match);
+      if (result) {
+        lastEvents.push({ type: sp.type, team: sp.team, at: time });
+        audio.pass();
+      }
+    }
+    input.endFrame();
+    return;
+  }
 
   if (match.phase === 'play') {
-    // Human control (home) unless autopilot drives both teams.
+    // Human control (home, and away in 2P mode) unless autopilot drives both.
     if (!autopilot) {
-      controlled = pickControlled();
-      steerHuman(dt);
+      controlled = pickControlled(match.teams[0]);
+      steerHumanPlayer(dt, controlled, hs1, DRIVERS[0]);
+      if (match.mode === '2p') {
+        controlled2 = pickControlled(match.teams[1]);
+        steerHumanPlayer(dt, controlled2, hs2, DRIVERS[1]);
+      } else {
+        controlled2 = null;
+      }
     } else {
       controlled = null;
+      controlled2 = null;
     }
 
-    // AI steers both teams; the human player is skipped inside updateTeamAi.
+    // AI steers both teams; the human players are skipped inside updateTeamAi.
+    // In 2P mode both keepers stay AI-driven: the controlled player is never
+    // a keeper, so the keeper branch in updateTeamAi always runs.
     updateTeamAi(brains[0], match.teams[0], match.teams[1], match.ball, match, dt, autopilot ? null : controlled, events);
-    updateTeamAi(brains[1], match.teams[1], match.teams[0], match.ball, match, dt, null, events);
+    updateTeamAi(brains[1], match.teams[1], match.teams[0], match.ball, match, dt, autopilot ? null : controlled2, events);
 
     for (const ev of events) {
       lastEvents.push({ ...ev, at: time });
@@ -395,6 +509,16 @@ function playStep(dt) {
         const scoring = goal === 'goal-home' ? 'home' : 'away';
         registerGoal(match, scoring, audio);
         lastEvents.push({ type: 'goal', team: scoring, at: time });
+      } else if (goal === 'out-left' || goal === 'out-right') {
+        // The ball crossed a goal line outside the mouth: corner or goal kick.
+        const end = goal === 'out-left' ? 'left' : 'right';
+        const sp = classifySetPiece(match, end);
+        const setPiece = setupSetPiece(match, sp.type, sp.team, end);
+        // AI takers kick on their own timer; human takers wait for the key.
+        setPiece.autoTake =
+          autopilot || (match.mode === '1p' && setPiece.team === 'away');
+        lastEvents.push({ type: 'deadball', team: sp.team, at: time });
+        audio.whistle(1);
       } else if (goal === 'post') {
         audio.post();
         lastEvents.push({ type: 'post', at: time });
@@ -404,13 +528,31 @@ function playStep(dt) {
     }
     resolvePossession();
   } else {
-    // Between phases the players drift back to their kick-off shape.
+    // Between phases the players drift back to their kick-off shape — except
+    // the goal scorer, who runs to the corner flag to celebrate, then throws
+    // his arms up when he gets there (or the moment has run its course).
     const all = match.teams.flatMap((t) => t.players);
     for (const p of all) {
-      p.targetX = p.x;
-      p.targetY = p.y;
-      p.targetSpeed = 0;
-      updatePlayerMovement(p, dt);
+      if (match.phase === 'goal' && match.celebration && p === match.celebration.scorer) {
+        const c = match.celebration;
+        const d = Math.hypot(c.cornerX - p.x, c.cornerY - p.y);
+        if (d < 34 || goalAge > CELEBRATION_ARRIVE_SECONDS) {
+          p.celebrating = true;
+          p.targetX = p.x;
+          p.targetY = p.y;
+          p.targetSpeed = 0;
+        } else {
+          p.targetX = c.cornerX;
+          p.targetY = c.cornerY;
+          p.targetSpeed = 260;
+          p.sprinting = true;
+        }
+      } else {
+        p.targetX = p.x;
+        p.targetY = p.y;
+        p.targetSpeed = 0;
+      }
+      updatePlayerMovement(p, sdt);
     }
   }
 
@@ -421,27 +563,39 @@ function playStep(dt) {
 
 function drawFrame() {
   ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
-  render(ctx, match, autopilot ? null : controlled, time);
+  render(ctx, match, autopilot ? null : controlled, time, autopilot ? null : controlled2);
   drawScoreboard(ctx, match);
   if (match.phase === 'play') {
-    drawMeters(ctx, autopilot ? null : controlled, controlled && controlled.hasBall ? chargeLevel(chargeTime) : 0);
-    drawControlsHint(ctx);
+    drawMeters(
+      ctx,
+      autopilot ? null : controlled,
+      controlled && controlled.hasBall ? chargeLevel(hs1.chargeTime) : 0,
+      autopilot ? null : controlled2,
+      controlled2 && controlled2.hasBall ? chargeLevel(hs2.chargeTime) : 0,
+    );
+    drawControlsHint(ctx, match);
   }
   if (match.phase === 'goal') drawGoalBanner(ctx, match, time);
+  if (match.phase === 'setpiece') drawSetPiecePrompt(ctx, match);
   if (match.phase === 'halftime') drawHalftime(ctx, match);
   if (match.phase === 'fulltime') drawFulltime(ctx, match);
   if (match.phase === 'title') drawTitle(ctx, match);
 }
 
-// Global keys: start, restart, demo toggle, mute.
+// Global keys: start, restart, mode select, demo toggle, mute.
 window.addEventListener('keydown', (event) => {
   audio.unlock();
   const key = event.key.toLowerCase();
   if (key === 'enter' && match.phase === 'title') startMatch(match);
+  if (key === '1' && match.phase === 'title') startMatch(match, '1p');
+  if (key === '2' && match.phase === 'title') startMatch(match, '2p');
   if (key === 'r' && isFullTime(match)) startMatch(match);
   if (key === 'p' && match.phase !== 'title') {
     autopilot = !autopilot;
-    if (autopilot) controlled = null;
+    if (autopilot) {
+      controlled = null;
+      controlled2 = null;
+    }
   }
   if (key === 'm') audio.toggleMuted();
 });

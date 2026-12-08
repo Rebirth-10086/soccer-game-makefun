@@ -52,8 +52,10 @@ export function kickBall(ball, angle, speed, heightSpeed, kickerTeam) {
 
 /**
  * Move the ball one fixed step. Returns 'goal-home' | 'goal-away' when the ball
- * crosses a goal line inside the mouth, 'post' when it clangs a post, else null.
- * The touchlines rebound (indoor rules): the ball is never out of play.
+ * crosses a goal line inside the mouth, 'out-left' | 'out-right' when it
+ * crosses a goal line outside the mouth (a corner or goal kick), 'post' when
+ * it clangs a post, else null. The touchlines rebound (indoor rules): the ball
+ * never goes out over the sides, so there are no throw-ins.
  */
 export function updateBall(ball, dt) {
   const drag = ball.z > 0.5 ? BALL_AIR_FRICTION : BALL_FRICTION;
@@ -86,7 +88,11 @@ export function updateBall(ball, dt) {
     if (ball.x > PITCH.right + GOAL.depth) return 'goal-home';
   }
 
-  // Walls: rebound off the touchlines and off the goal lines outside the mouth.
+  // Walls: rebound off the touchlines. A ball that crosses a goal line
+  // outside the mouth is a set piece (corner or goal kick), not a rebound:
+  // stop it dead on the line and let the caller classify it from the ball's
+  // last touch. A high ball (z >= 90) sails over and rebounds as before, so
+  // a rising shot cannot manufacture a corner.
   if (ball.y - BALL_RADIUS < PITCH.top) {
     ball.y = PITCH.top + BALL_RADIUS;
     ball.vy = Math.abs(ball.vy) * BALL_RESTITUTION;
@@ -97,10 +103,22 @@ export function updateBall(ball, dt) {
   }
   if (!inMouth) {
     if (ball.x - BALL_RADIUS < PITCH.left) {
+      if (ball.z < 90) {
+        ball.x = PITCH.left - BALL_RADIUS;
+        ball.vx = 0;
+        ball.vy = 0;
+        return 'out-left';
+      }
       ball.x = PITCH.left + BALL_RADIUS;
       ball.vx = Math.abs(ball.vx) * BALL_RESTITUTION;
     }
     if (ball.x + BALL_RADIUS > PITCH.right) {
+      if (ball.z < 90) {
+        ball.x = PITCH.right + BALL_RADIUS;
+        ball.vx = 0;
+        ball.vy = 0;
+        return 'out-right';
+      }
       ball.x = PITCH.right - BALL_RADIUS;
       ball.vx = -Math.abs(ball.vx) * BALL_RESTITUTION;
     }

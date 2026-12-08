@@ -47,6 +47,8 @@ export function createPlayer(team, spec, index) {
     diveTimer: 0,
     diveX: 0,
     diveY: 0,
+    // Celebrating a goal: arms raised, bouncing by the corner flag.
+    celebrating: false,
     // Has the ball glued to this player's feet right now.
     hasBall: false,
     // Game time when this player last trapped the ball (first-touch grace).

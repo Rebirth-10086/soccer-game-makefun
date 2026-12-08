@@ -134,6 +134,11 @@ function drawPlayer(ctx, player, active, time) {
   const kit = player.role === 'GK' ? team.keeperKit : team.kit;
   const trim = player.role === 'GK' ? team.keeperTrim : team.trim;
 
+  // A celebrating scorer bounces on the spot, arms in the air.
+  const bounce = player.celebrating ? Math.abs(Math.sin(time * 7)) * 5 : 0;
+  const px = player.x;
+  const py = player.y - bounce;
+
   // Ground shadow.
   ctx.fillStyle = COLOURS.shadow;
   ctx.beginPath();
@@ -145,29 +150,42 @@ function drawPlayer(ctx, player, active, time) {
     ctx.strokeStyle = COLOURS.accent;
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(player.x, player.y, PLAYER_RADIUS + 6 + Math.sin(time * 5) * 1.5, 0, Math.PI * 2);
+    ctx.arc(px, py, PLAYER_RADIUS + 6 + Math.sin(time * 5) * 1.5, 0, Math.PI * 2);
     ctx.stroke();
   }
 
   // Kit disc with trim ring.
   ctx.fillStyle = kit;
   ctx.beginPath();
-  ctx.arc(player.x, player.y, PLAYER_RADIUS, 0, Math.PI * 2);
+  ctx.arc(px, py, PLAYER_RADIUS, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = trim;
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(player.x, player.y, PLAYER_RADIUS - 1, 0, Math.PI * 2);
+  ctx.arc(px, py, PLAYER_RADIUS - 1, 0, Math.PI * 2);
   ctx.stroke();
+
+  // Arms raised while celebrating: two lines thrown up from the disc.
+  if (player.celebrating) {
+    ctx.strokeStyle = trim;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - 6, py - 6);
+    ctx.lineTo(px - 13, py - 24);
+    ctx.moveTo(px + 6, py - 6);
+    ctx.lineTo(px + 13, py - 24);
+    ctx.stroke();
+  }
 
   // Facing wedge: a small nose showing which way the player runs.
   const fx = Math.cos(player.facing);
   const fy = Math.sin(player.facing);
   ctx.fillStyle = trim;
   ctx.beginPath();
-  ctx.moveTo(player.x + fx * (PLAYER_RADIUS + 5), player.y + fy * (PLAYER_RADIUS + 5));
-  ctx.lineTo(player.x - fy * 5 + fx * (PLAYER_RADIUS - 4), player.y + fx * 5 + fy * (PLAYER_RADIUS - 4));
-  ctx.lineTo(player.x + fy * 5 + fx * (PLAYER_RADIUS - 4), player.y - fx * 5 + fy * (PLAYER_RADIUS - 4));
+  ctx.moveTo(px + fx * (PLAYER_RADIUS + 5), py + fy * (PLAYER_RADIUS + 5));
+  ctx.lineTo(px - fy * 5 + fx * (PLAYER_RADIUS - 4), py + fx * 5 + fy * (PLAYER_RADIUS - 4));
+  ctx.lineTo(px + fy * 5 + fx * (PLAYER_RADIUS - 4), py - fx * 5 + fy * (PLAYER_RADIUS - 4));
   ctx.closePath();
   ctx.fill();
 
@@ -176,15 +194,15 @@ function drawPlayer(ctx, player, active, time) {
   ctx.font = 'bold 11px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(String(player.number), player.x, player.y + 0.5);
+  ctx.fillText(String(player.number), px, py + 0.5);
 
   // Stamina bar over the active player and over the ball carrier, so the
   // stamina system reads in every screenshot, human or autopilot.
   if (active || player.hasBall) {
     const w = 34;
     const h = 4;
-    const x = player.x - w / 2;
-    const y = player.y - PLAYER_RADIUS - 13;
+    const x = px - w / 2;
+    const y = py - PLAYER_RADIUS - 13;
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
     ctx.fillStyle = player.stamina < 25 ? '#ef4444' : '#4ade80';
@@ -261,8 +279,9 @@ function drawConfetti(ctx, crowd) {
   }
 }
 
-/** Paint one frame of the match. `controlled` is the human player (or null). */
-export function render(ctx, match, controlled, time) {
+/** Paint one frame of the match. `controlled` / `controlled2` are the human
+ *  players (or null). */
+export function render(ctx, match, controlled, time, controlled2) {
   ctx.save();
   // Screen shake after a goal: a few pixels that decay fast.
   if (match.shake > 0.2) {
@@ -280,7 +299,7 @@ export function render(ctx, match, controlled, time) {
   const all = match.teams.flatMap((t) => t.players);
   const sorted = [...all].sort((a, b) => (a.hasBall ? 1 : 0) - (b.hasBall ? 1 : 0));
   for (const player of sorted) {
-    drawPlayer(ctx, player, player === controlled, time);
+    drawPlayer(ctx, player, player === controlled || player === controlled2, time);
   }
   drawBall(ctx, match.ball, time);
   drawConfetti(ctx, match.crowd);

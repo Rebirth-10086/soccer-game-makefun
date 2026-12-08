@@ -31,6 +31,15 @@ export const GOAL_CELEBRATION_SECONDS = 2.6;
 export const HALFTIME_SECONDS = 3.0;
 export const KICKOFF_PAUSE_SECONDS = 0.9;
 
+// Goal highlight: the first second after a goal plays in slow motion, then
+// the scorer runs to the corner flag to celebrate.
+export const SLOWMO_SECONDS = 1.0; // real seconds of slow motion after a goal
+export const SLOWMO_SCALE = 0.35; // time scale during the slow-motion beat
+export const CELEBRATION_ARRIVE_SECONDS = 1.2; // game seconds before arms go up
+
+// Set pieces: the taker has this long before an AI taker kicks automatically.
+export const SETPIECE_AUTO_SECONDS = 1.2;
+
 // Players and ball.
 export const PLAYER_RADIUS = 12;
 export const BALL_RADIUS = 8;

@@ -104,8 +104,7 @@ export function playThroughBall(ball, carrier, teammates, opponents, attackDir) 
  * Pass toward the mouse pointer instead of a chosen teammate: the ball goes
  * where the player points, and the nearest teammate in that direction is told
  * to meet it. Returns the receiving player or null.
- */
-export function playPointedPass(ball, carrier, teammates, pointer) {
+ */export function playPointedPass(ball, carrier, teammates, pointer) {
   const angle = Math.atan2(pointer.y - ball.y, pointer.x - ball.x);
   const dist = Math.hypot(pointer.x - ball.x, pointer.y - ball.y);
   const speed = Math.min(PASS_SPEED, 240 + dist * 0.5);
@@ -127,4 +126,60 @@ export function playPointedPass(ball, carrier, teammates, pointer) {
     receiver.runY = pointer.y;
   }
   return { receiver, angle, speed, through: false };
+}
+
+/**
+ * Take a corner: a lofted cross toward the penalty spot, so it drops into
+ * the box where attackers are running. The furthest-forward teammate is sent
+ * to meet it. `random` is the match's seeded generator, so the landing spot
+ * varies but stays reproducible.
+ */
+export function playCorner(ball, taker, teammates, goalX, attackDir, random) {
+  const spotX = goalX - attackDir * 88;
+  const spotY = PITCH.cy + (random() - 0.5) * 70;
+  const angle = Math.atan2(spotY - ball.y, spotX - ball.x);
+  kickBall(ball, angle, 430, 230, taker.team);
+  taker.hasBall = false;
+  let receiver = null;
+  let best = -Infinity;
+  for (const mate of teammates) {
+    if (mate === taker || mate.role === 'GK') continue;
+    const ahead = (mate.x - taker.x) * attackDir;
+    if (ahead > best) {
+      best = ahead;
+      receiver = mate;
+    }
+  }
+  if (receiver) {
+    receiver.runX = spotX;
+    receiver.runY = spotY;
+  }
+  return { receiver, angle, speed: 430, through: false };
+}
+
+/**
+ * Take a goal kick: a long lofted ball upfield toward the furthest-forward
+ * teammate, who runs onto it. Same shape as a corner, flatter and longer.
+ */
+export function playGoalKick(ball, taker, teammates, attackDir) {
+  let receiver = null;
+  let best = -Infinity;
+  for (const mate of teammates) {
+    if (mate === taker || mate.role === 'GK') continue;
+    const ahead = (mate.x - taker.x) * attackDir;
+    if (ahead > best) {
+      best = ahead;
+      receiver = mate;
+    }
+  }
+  const targetX = receiver ? receiver.x + attackDir * 60 : taker.x + attackDir * 320;
+  const targetY = receiver ? receiver.y : PITCH.cy;
+  const angle = Math.atan2(targetY - ball.y, targetX - ball.x);
+  kickBall(ball, angle, 560, 170, taker.team);
+  taker.hasBall = false;
+  if (receiver) {
+    receiver.runX = targetX;
+    receiver.runY = targetY;
+  }
+  return { receiver, angle, speed: 560, through: false };
 }

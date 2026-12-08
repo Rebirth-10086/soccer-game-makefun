@@ -27,14 +27,26 @@ export function drawScoreboard(ctx, match) {
   ctx.fillStyle = '#cfe3ff';
   const halfLabel = match.phase === 'fulltime' ? 'FULL TIME' : match.half === 1 ? '1ST HALF' : '2ND HALF';
   ctx.fillText(`${match.displayClock()}   ·   ${halfLabel}`, CANVAS_W / 2, y + 35);
+  if (match.mode === '2p') {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = COLOURS.accent;
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.fillText('2P LOCAL', x + barW - 10, y + 35);
+    ctx.textAlign = 'center';
+  }
 }
 
-/** Bottom meters: the controlled player's stamina, and the shot-power meter. */
-export function drawMeters(ctx, controlled, chargeLevel) {
+/** Bottom meters: the controlled players' stamina, and the shot-power meter. */
+export function drawMeters(ctx, controlled, chargeLevel, controlled2, chargeLevel2) {
+  drawOneMeter(ctx, controlled, chargeLevel, 1);
+  if (controlled2) drawOneMeter(ctx, controlled2, chargeLevel2 || 0, 2);
+}
+
+function drawOneMeter(ctx, controlled, charge, seat) {
   if (!controlled) return;
   const barW = 220;
   const barH = 10;
-  const x = (CANVAS_W - barW) / 2;
+  const x = seat === 2 ? CANVAS_W - barW - 16 : 16;
   const y = CANVAS_H - 40;
   ctx.fillStyle = 'rgba(8,18,30,0.7)';
   roundRect(ctx, x - 8, y - 20, barW + 16, 58, 8);
@@ -51,24 +63,56 @@ export function drawMeters(ctx, controlled, chargeLevel) {
   ctx.fillText(`STAMINA  ${controlled.name}  #${controlled.number}`, x, y - 8);
 
   // Shot power, shown while charging (and a faint track otherwise).
-  if (chargeLevel > 0) {
+  if (charge > 0) {
     const py = y + 20;
     ctx.fillStyle = '#334155';
     ctx.fillRect(x, py, barW, barH);
-    ctx.fillStyle = chargeLevel > 0.66 ? '#ef4444' : chargeLevel > 0.33 ? '#f59e0b' : '#4ade80';
-    ctx.fillRect(x, py, barW * chargeLevel, barH);
+    ctx.fillStyle = charge > 0.66 ? '#ef4444' : charge > 0.33 ? '#f59e0b' : '#4ade80';
+    ctx.fillRect(x, py, barW * charge, barH);
     ctx.fillStyle = '#ffffff';
     ctx.fillText('SHOT POWER — release to shoot', x, py + 20);
   }
 }
 
 /** Small control reminder along the bottom edge during play. */
-export function drawControlsHint(ctx) {
+export function drawControlsHint(ctx, match) {
   ctx.fillStyle = 'rgba(255,255,255,0.75)';
   ctx.font = '12px system-ui, sans-serif';
-  ctx.textAlign = 'left';
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('WASD move  ·  J / click pass  ·  T through ball  ·  hold K shoot  ·  Shift sprint  ·  P demo  ·  M mute', 16, CANVAS_H - 12);
+  const text = match && match.mode === '2p'
+    ? 'P1  WASD move · J pass · T through · hold K shoot · Shift sprint      P2  arrows move · , pass · / through · hold . shoot · \' sprint'
+    : 'WASD move  ·  J / click pass  ·  T through ball  ·  hold K shoot  ·  Shift sprint  ·  P demo  ·  M mute';
+  ctx.fillText(text, CANVAS_W / 2, CANVAS_H - 12);
+}
+
+/** Set-piece prompt: what the dead ball is and which key takes it. */
+export function drawSetPiecePrompt(ctx, match) {
+  const sp = match.setPiece;
+  if (!sp) return;
+  const team = match.teams.find((t) => t.id === sp.team);
+  const label = sp.type === 'corner' ? 'CORNER' : 'GOAL KICK';
+  const key = sp.team === 'home' ? 'J' : (match.mode === '2p' ? ',' : 'auto');
+  const line = key === 'auto'
+    ? `${label} — ${team.name} takes it shortly`
+    : `${label} — ${team.name} · press ${key} to take it`;
+
+  // Pulsing ring around the ball on the spot.
+  const pulse = 1 + Math.sin(performance.now() / 240) * 0.12;
+  ctx.strokeStyle = COLOURS.accent;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(match.ball.x, match.ball.y, 22 * pulse, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(8,18,30,0.82)';
+  roundRect(ctx, CANVAS_W / 2 - 290, 96, 580, 46, 10);
+  ctx.fill();
+  ctx.fillStyle = COLOURS.accent;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText(line, CANVAS_W / 2, 119);
 }
 
 /** The GOAL banner: big, centred, with the scorer and the minute. */
@@ -81,17 +125,21 @@ export function drawGoalBanner(ctx, match, time) {
   ctx.translate(CANVAS_W / 2, 300);
   ctx.scale(0.8 + 0.2 * pop, 0.8 + 0.2 * pop);
   ctx.globalAlpha = Math.min(1, GOAL_BANNER_AGE(match) * 4);
-  ctx.fillStyle = 'rgba(8,18,30,0.78)';
-  roundRect(ctx, -260, -58, 520, 116, 14);
+  ctx.fillStyle = 'rgba(8,18,30,0.82)';
+  roundRect(ctx, -290, -66, 580, 132, 16);
   ctx.fill();
+  ctx.strokeStyle = COLOURS.accent;
+  ctx.lineWidth = 3;
+  roundRect(ctx, -290, -66, 580, 132, 16);
+  ctx.stroke();
   ctx.fillStyle = COLOURS.accent;
-  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.font = 'bold 76px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('GOAL!', 0, -12);
+  ctx.fillText('GOAL!', 0, -14);
   ctx.fillStyle = '#ffffff';
   ctx.font = '600 20px system-ui, sans-serif';
-  ctx.fillText(`${goal.scorer}  ·  ${team.name}  ·  ${goal.minute}'`, 0, 36);
+  ctx.fillText(`${goal.scorer}  ·  ${team.name}  ·  ${goal.minute}'`, 0, 42);
   ctx.restore();
 }
 
@@ -107,29 +155,30 @@ export function drawTitle(ctx, match) {
   ctx.textBaseline = 'middle';
   ctx.fillStyle = COLOURS.accent;
   ctx.font = 'bold 72px system-ui, sans-serif';
-  ctx.fillText('HARBOR CUP', CANVAS_W / 2, 190);
+  ctx.fillText('HARBOR CUP', CANVAS_W / 2, 168);
   ctx.fillStyle = '#ffffff';
   ctx.font = '600 26px system-ui, sans-serif';
-  ctx.fillText('Five-a-side football  ·  Harbor Rovers vs Milltown Athletic', CANVAS_W / 2, 258);
+  ctx.fillText('Five-a-side football  ·  Harbor Rovers vs Milltown Athletic', CANVAS_W / 2, 232);
   ctx.font = '17px system-ui, sans-serif';
   ctx.fillStyle = '#dbeafe';
   const lines = [
-    'WASD / arrows — move the ringed player',
-    'J or click — pass (aim with the mouse)  ·  T — through ball',
-    'Hold K or Space — charge a shot, release to fire  ·  Shift — sprint',
-    'Without the ball: J switches player, K tackles. Stamina drains as you sprint.',
+    'P1 — WASD move · J or click pass · T through ball · hold K shoot · Shift sprint',
+    'P2 — arrow keys move · , pass · / through ball · hold . shoot · \' sprint',
+    'Without the ball: pass key switches player, shoot key tackles. Stamina drains as you sprint.',
+    'Corners and goal kicks when the ball crosses a goal line; throw-ins never happen — the sides rebound.',
     'Two 45-minute halves on a fast clock. First to the final whistle wins.',
   ];
-  lines.forEach((line, i) => ctx.fillText(line, CANVAS_W / 2, 316 + i * 30));
+  lines.forEach((line, i) => ctx.fillText(line, CANVAS_W / 2, 282 + i * 28));
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 24px system-ui, sans-serif';
   const pulse = 0.65 + Math.sin(performance.now() / 300) * 0.35;
   ctx.globalAlpha = pulse;
-  ctx.fillText('Press ENTER or click to kick off', CANVAS_W / 2, 512);
+  ctx.fillText('Press 1 or ENTER — 1 player vs AI', CANVAS_W / 2, 468);
+  ctx.fillText('Press 2 — 2 players, same keyboard', CANVAS_W / 2, 500);
   ctx.globalAlpha = 1;
   ctx.font = '15px system-ui, sans-serif';
   ctx.fillStyle = '#9fb4c8';
-  ctx.fillText('P — watch a demo match (autopilot)  ·  M — mute', CANVAS_W / 2, 552);
+  ctx.fillText('P — watch a demo match (autopilot)  ·  M — mute', CANVAS_W / 2, 548);
 }
 
 /** Half-time card, shown while the ends are swapped. */
